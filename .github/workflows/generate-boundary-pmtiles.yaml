@@ -23,7 +23,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -67,7 +67,9 @@ jobs:
           echo "Using Overture release: $OVERTURE_RELEASE"
           PARQUET_PATH="${S3_BASE}/${OVERTURE_RELEASE}/theme=divisions/type=division_area/*"
 
-          SUBTYPES=("locality" "county" "region" "country")
+          # macrohood/neighborhood/microhood carry suburbs that Overture does not model
+          # as localities (e.g. Parramatta sits inside the "Sydney" locality).
+          SUBTYPES=("locality" "macrohood" "neighborhood" "microhood" "county" "region" "country")
           for SUBTYPE in "${SUBTYPES[@]}"; do
             echo "Extracting ${SUBTYPE}..."
             duckdb -c "
@@ -115,7 +117,7 @@ jobs:
                     parent_division_id
                 FROM read_parquet('${DIVISION_PATH}')
                 WHERE country IN ('AU', 'NZ')
-                  AND subtype IN ('locality', 'county', 'region', 'country')
+                  AND subtype IN ('locality', 'macrohood', 'neighborhood', 'microhood', 'county', 'region', 'country')
             ),
             parents AS (
                 SELECT
@@ -161,11 +163,49 @@ jobs:
             --simplification=1 \
             --force \
             --named-layer=locality:locality.geojson \
+            --named-layer=macrohood:macrohood.geojson \
+            --named-layer=neighborhood:neighborhood.geojson \
+            --named-layer=microhood:microhood.geojson \
             --named-layer=county:county.geojson \
             --named-layer=region:region.geojson \
             --named-layer=country:country.geojson
 
           echo "PIP PMTiles size: $(du -h boundaries-pip.pmtiles | cut -f1)"
+
+      # Unclipped, unquantised polygons with a packed Hilbert R-tree: a bbox search
+      # returns whole features for an exact point-in-polygon test, and the file can
+      # be memory-mapped or read with HTTP range requests.
+      - name: Generate PIP FlatGeobuf (full precision, spatial index)
+        env:
+          OVERTURE_RELEASE: ${{ steps.release.outputs.version }}
+        run: |
+          PARQUET_PATH="${S3_BASE}/${OVERTURE_RELEASE}/theme=divisions/type=division_area/*"
+
+          duckdb -c "
+            INSTALL spatial;
+            INSTALL httpfs;
+            LOAD spatial;
+            LOAD httpfs;
+            SET s3_region = 'us-west-2';
+
+            COPY (
+                SELECT
+                    id,
+                    names.primary AS name,
+                    subtype,
+                    class,
+                    admin_level,
+                    country,
+                    region,
+                    geometry
+                FROM read_parquet('${PARQUET_PATH}')
+                WHERE country IN ('AU', 'NZ')
+                  AND subtype IN ('locality', 'macrohood', 'neighborhood', 'microhood', 'county', 'region', 'country')
+            ) TO 'boundaries-pip.fgb'
+            WITH (FORMAT GDAL, DRIVER 'FlatGeobuf', LAYER_CREATION_OPTIONS 'SPATIAL_INDEX=YES');
+          "
+
+          echo "PIP FlatGeobuf size: $(du -h boundaries-pip.fgb | cut -f1)"
 
       - name: Generate render PMTiles (multiple zooms, simplified)
         run: |
@@ -182,6 +222,9 @@ jobs:
             --no-simplification-of-shared-nodes \
             --force \
             --named-layer=locality:locality.geojson \
+            --named-layer=macrohood:macrohood.geojson \
+            --named-layer=neighborhood:neighborhood.geojson \
+            --named-layer=microhood:microhood.geojson \
             --named-layer=county:county.geojson \
             --named-layer=region:region.geojson \
             --named-layer=country:country.geojson
@@ -201,6 +244,10 @@ jobs:
             - No tile compression, no simplification
             - Optimised for spatial lookup accuracy (~0.5m)
 
+            **boundaries-pip.fgb** - Point-in-polygon queries (FlatGeobuf)
+            - Full-precision, unclipped polygons with a spatial index
+            - Columns: id, name, subtype, class, admin_level, country, region
+
             **boundaries-render.pmtiles** - Map rendering
             - Zoom levels: ${{ env.RENDER_MIN_ZOOM }}–${{ env.RENDER_MAX_ZOOM }}
             - Standard simplification for smaller file size
@@ -209,9 +256,10 @@ jobs:
             **boundaries.csv** - Flat lookup table with parent hierarchy
             - Columns: id, name, country, region, subtype, admin_level, parent_division_id, parent_name, parent_subtype
 
-            **Layers:** locality, county, region, country
+            **Layers:** locality, macrohood, neighborhood, microhood, county, region, country
             **Source:** Overture Maps divisions theme
           files: |
             boundaries-pip.pmtiles
+            boundaries-pip.fgb
             boundaries-render.pmtiles
             boundaries.csv
