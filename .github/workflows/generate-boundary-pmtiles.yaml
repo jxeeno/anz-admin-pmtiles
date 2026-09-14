@@ -1,269 +1,74 @@
-name: Generate Boundaries PMTiles
+name: Generate Boundaries
 
 on:
   workflow_dispatch:
-    inputs:
-      overture_release:
-        description: "Overture Maps release (e.g. 2026-02-18.0). Leave empty to use latest."
-        required: false
-        default: ""
   schedule:
-    # Run monthly to pick up Overture Maps updates
+    # Monthly. Geoscape publishes quarterly; LINZ updates boundaries as they change.
     - cron: '0 0 1 * *'
 
 permissions:
   contents: write
 
 env:
-  PIP_ZOOM: 15
-  RENDER_MIN_ZOOM: 4
-  RENDER_MAX_ZOOM: 14
-  S3_BASE: "s3://overturemaps-us-west-2/release"
+  DUCKDB_VERSION: v1.5.5
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve Overture release
-        id: release
-        run: |
-          INPUT_RELEASE="${{ github.event.inputs.overture_release }}"
-          if [ -n "$INPUT_RELEASE" ]; then
-            echo "Using manually specified release: $INPUT_RELEASE"
-            echo "version=$INPUT_RELEASE" >> "$GITHUB_OUTPUT"
-          else
-            echo "Discovering latest release from STAC catalog..."
-            LATEST=$(curl -s https://stac.overturemaps.org | jq -r '.latest')
-            echo "Discovered latest release: $LATEST"
-            echo "version=$LATEST" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Install DuckDB
         run: |
-          DUCKDB_VERSION="v1.2.1"
           wget -q "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb_cli-linux-amd64.zip"
-          unzip duckdb_cli-linux-amd64.zip
-          chmod +x duckdb
+          unzip -q duckdb_cli-linux-amd64.zip
           sudo mv duckdb /usr/local/bin/
+          duckdb --version
 
       - name: Install Tippecanoe
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential libsqlite3-dev zlib1g-dev
-          git clone https://github.com/felt/tippecanoe.git
-          cd tippecanoe
-          make -j$(nproc)
-          sudo make install
+          git clone --depth 1 https://github.com/felt/tippecanoe.git
+          make -C tippecanoe -j"$(nproc)"
+          sudo make -C tippecanoe install
 
-      - name: Extract division areas (GeoJSON for PMTiles)
+      - name: Build boundaries
+        id: build
         env:
-          OVERTURE_RELEASE: ${{ steps.release.outputs.version }}
-        run: |
-          echo "Using Overture release: $OVERTURE_RELEASE"
-          PARQUET_PATH="${S3_BASE}/${OVERTURE_RELEASE}/theme=divisions/type=division_area/*"
-
-          # macrohood/neighborhood/microhood carry suburbs that Overture does not model
-          # as localities (e.g. Parramatta sits inside the "Sydney" locality).
-          SUBTYPES=("locality" "macrohood" "neighborhood" "microhood" "county" "region" "country")
-          for SUBTYPE in "${SUBTYPES[@]}"; do
-            echo "Extracting ${SUBTYPE}..."
-            duckdb -c "
-              INSTALL spatial;
-              INSTALL httpfs;
-              LOAD spatial;
-              LOAD httpfs;
-              SET s3_region = 'us-west-2';
-
-              COPY (
-                  SELECT
-                      id,
-                      names.primary AS name,
-                      subtype,
-                      admin_level,
-                      geometry
-                  FROM read_parquet('${PARQUET_PATH}')
-                  WHERE country IN ('AU', 'NZ')
-                    AND subtype = '${SUBTYPE}'
-              ) TO '${SUBTYPE}.geojson'
-              WITH (FORMAT GDAL, DRIVER 'GeoJSON');
-            "
-            echo "${SUBTYPE} features: $(grep -c '"Feature"' ${SUBTYPE}.geojson || echo '0')"
-          done
-
-      - name: Export CSV with parent hierarchy
-        env:
-          OVERTURE_RELEASE: ${{ steps.release.outputs.version }}
-        run: |
-          DIVISION_PATH="${S3_BASE}/${OVERTURE_RELEASE}/theme=divisions/type=division/*"
-
-          duckdb -c "
-            INSTALL httpfs;
-            LOAD httpfs;
-            SET s3_region = 'us-west-2';
-
-            COPY (
-                WITH divisions AS (
-                    SELECT
-                        id,
-                        names.primary AS name,
-                        country,
-                        region,
-                        subtype,
-                        admin_level,
-                        parent_division_id
-                    FROM read_parquet('${DIVISION_PATH}')
-                    WHERE country IN ('AU', 'NZ')
-                      AND subtype IN ('locality', 'macrohood', 'neighborhood', 'microhood', 'county', 'region', 'country')
-                ),
-                parents AS (
-                    SELECT
-                        id,
-                        names.primary AS name,
-                        subtype
-                    FROM read_parquet('${DIVISION_PATH}')
-                    WHERE country IN ('AU', 'NZ')
-                )
-                SELECT
-                    d.id,
-                    d.name,
-                    d.country,
-                    d.region,
-                    d.subtype,
-                    d.admin_level,
-                    d.parent_division_id,
-                    p.name AS parent_name,
-                    p.subtype AS parent_subtype
-                FROM divisions d
-                LEFT JOIN parents p ON d.parent_division_id = p.id
-                ORDER BY d.country, d.subtype, d.name
-            ) TO 'boundaries.csv'
-            WITH (HEADER, DELIMITER ',');
-          "
-          # duckdb -c can exit 0 on SQL errors; fail here rather than publish without the file.
-          test -s boundaries.csv || { echo "boundaries.csv was not written"; exit 1; }
-          echo "CSV rows: $(wc -l < boundaries.csv)"
-
-      - name: Generate PIP PMTiles (single zoom, full precision)
-        run: |
-          tippecanoe \
-            --output=boundaries-pip.pmtiles \
-            --name="AU/NZ Boundaries (PIP)" \
-            --description="High-precision boundaries for point-in-polygon queries" \
-            --attribution="© OpenStreetMap contributors, Overture Maps Foundation" \
-            --minimum-zoom=${PIP_ZOOM} \
-            --maximum-zoom=${PIP_ZOOM} \
-            --no-feature-limit \
-            --no-tile-size-limit \
-            --no-tile-compression \
-            --detect-shared-borders \
-            --no-simplification-of-shared-nodes \
-            --simplification=1 \
-            --force \
-            --named-layer=locality:locality.geojson \
-            --named-layer=macrohood:macrohood.geojson \
-            --named-layer=neighborhood:neighborhood.geojson \
-            --named-layer=microhood:microhood.geojson \
-            --named-layer=county:county.geojson \
-            --named-layer=region:region.geojson \
-            --named-layer=country:country.geojson
-
-          echo "PIP PMTiles size: $(du -h boundaries-pip.pmtiles | cut -f1)"
-
-      # Unclipped, unquantised polygons with a packed Hilbert R-tree: a bbox search
-      # returns whole features for an exact point-in-polygon test, and the file can
-      # be memory-mapped or read with HTTP range requests.
-      - name: Generate PIP FlatGeobuf (full precision, spatial index)
-        env:
-          OVERTURE_RELEASE: ${{ steps.release.outputs.version }}
-        run: |
-          PARQUET_PATH="${S3_BASE}/${OVERTURE_RELEASE}/theme=divisions/type=division_area/*"
-
-          duckdb -c "
-            INSTALL spatial;
-            INSTALL httpfs;
-            LOAD spatial;
-            LOAD httpfs;
-            SET s3_region = 'us-west-2';
-
-            COPY (
-                SELECT
-                    id,
-                    names.primary AS name,
-                    subtype,
-                    class,
-                    admin_level,
-                    country,
-                    region,
-                    geometry
-                FROM read_parquet('${PARQUET_PATH}')
-                WHERE country IN ('AU', 'NZ')
-                  AND subtype IN ('locality', 'macrohood', 'neighborhood', 'microhood', 'county', 'region', 'country')
-            ) TO 'boundaries-pip.fgb'
-            WITH (FORMAT GDAL, DRIVER 'FlatGeobuf', LAYER_CREATION_OPTIONS 'SPATIAL_INDEX=YES');
-          "
-
-          test -s boundaries-pip.fgb || { echo "boundaries-pip.fgb was not written"; exit 1; }
-          echo "PIP FlatGeobuf size: $(du -h boundaries-pip.fgb | cut -f1)"
-
-      - name: Generate render PMTiles (multiple zooms, simplified)
-        run: |
-          tippecanoe \
-            --output=boundaries-render.pmtiles \
-            --name="AU/NZ Boundaries (Render)" \
-            --description="Boundaries optimised for map rendering" \
-            --attribution="© OpenStreetMap contributors, Overture Maps Foundation" \
-            --minimum-zoom=${RENDER_MIN_ZOOM} \
-            --maximum-zoom=${RENDER_MAX_ZOOM} \
-            --no-feature-limit \
-            --no-tile-size-limit \
-            --detect-shared-borders \
-            --no-simplification-of-shared-nodes \
-            --force \
-            --named-layer=locality:locality.geojson \
-            --named-layer=macrohood:macrohood.geojson \
-            --named-layer=neighborhood:neighborhood.geojson \
-            --named-layer=microhood:microhood.geojson \
-            --named-layer=county:county.geojson \
-            --named-layer=region:region.geojson \
-            --named-layer=country:country.geojson
-
-          echo "Render PMTiles size: $(du -h boundaries-render.pmtiles | cut -f1)"
+          LINZ_API_KEY: ${{ secrets.LINZ_API_KEY }}
+        run: scripts/build.sh
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: boundaries-${{ steps.release.outputs.version }}
-          name: Boundaries - Overture ${{ steps.release.outputs.version }}
-          body: |
-            AU/NZ administrative boundaries from Overture Maps release `${{ steps.release.outputs.version }}`.
-
-            **boundaries-pip.pmtiles** - Point-in-polygon queries
-            - Single zoom level: ${{ env.PIP_ZOOM }}
-            - No tile compression, no simplification
-            - Optimised for spatial lookup accuracy (~0.5m)
-
-            **boundaries-pip.fgb** - Point-in-polygon queries (FlatGeobuf)
-            - Full-precision, unclipped polygons with a spatial index
-            - Columns: id, name, subtype, class, admin_level, country, region
-
-            **boundaries-render.pmtiles** - Map rendering
-            - Zoom levels: ${{ env.RENDER_MIN_ZOOM }}–${{ env.RENDER_MAX_ZOOM }}
-            - Standard simplification for smaller file size
-            - Optimised for visual display
-
-            **boundaries.csv** - Flat lookup table with parent hierarchy
-            - Columns: id, name, country, region, subtype, admin_level, parent_division_id, parent_name, parent_subtype
-
-            **Layers:** locality, macrohood, neighborhood, microhood, county, region, country
-            **Source:** Overture Maps divisions theme
+          tag_name: ${{ steps.build.outputs.tag }}
+          name: Boundaries - AU ${{ steps.build.outputs.geoscape_release }} / NZ ${{ steps.build.outputs.nz_version }}
           fail_on_unmatched_files: true
+          body: |
+            Administrative boundaries for Australia and New Zealand from official sources.
+
+            | Country | Source | Version |
+            |---|---|---|
+            | Australia | Geoscape Administrative Boundaries (localities, local government areas); ABS ASGS state and territory boundaries | ${{ steps.build.outputs.geoscape_release }} (${{ steps.build.outputs.au_version }}) |
+            | New Zealand | LINZ NZ Suburbs and Localities (layer 113764) | retrieved ${{ steps.build.outputs.nz_version }} |
+
+            **boundaries-pip.fgb** - FlatGeobuf with a spatial index; full-precision, unclipped polygons for point-in-polygon and bbox queries
+            **boundaries-pip.pmtiles** - single zoom (15), no simplification, uncompressed tiles
+            **boundaries-render.pmtiles** - zooms 4–14, simplified for map display
+            **boundaries.csv** - one row per area with its state/region and county
+
+            **Layers:** locality, water, county, region
+
+            **Attribution**
+            - Incorporates or developed using Administrative Boundaries © Geoscape Australia licensed by the Commonwealth of Australia under Creative Commons Attribution 4.0 International licence (CC BY 4.0).
+            - Based on Australian Bureau of Statistics data, licensed under CC BY 4.0.
+            - Sourced from the LINZ Data Service and licensed for reuse under the CC BY 4.0 licence.
           files: |
-            boundaries-pip.pmtiles
-            boundaries-pip.fgb
-            boundaries-render.pmtiles
-            boundaries.csv
+            dist/boundaries-pip.fgb
+            dist/boundaries-pip.pmtiles
+            dist/boundaries-render.pmtiles
+            dist/boundaries.csv

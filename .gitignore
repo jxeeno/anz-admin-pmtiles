@@ -1,0 +1,6 @@
+# Build downloads and outputs (scripts/build.sh)
+work/
+dist/
+
+# Local secrets
+.env
