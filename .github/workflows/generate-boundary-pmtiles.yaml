@@ -106,28 +106,28 @@ jobs:
             LOAD httpfs;
             SET s3_region = 'us-west-2';
 
-            WITH divisions AS (
-                SELECT
-                    id,
-                    names.primary AS name,
-                    country,
-                    region,
-                    subtype,
-                    admin_level,
-                    parent_division_id
-                FROM read_parquet('${DIVISION_PATH}')
-                WHERE country IN ('AU', 'NZ')
-                  AND subtype IN ('locality', 'macrohood', 'neighborhood', 'microhood', 'county', 'region', 'country')
-            ),
-            parents AS (
-                SELECT
-                    id,
-                    names.primary AS name,
-                    subtype
-                FROM read_parquet('${DIVISION_PATH}')
-                WHERE country IN ('AU', 'NZ')
-            )
             COPY (
+                WITH divisions AS (
+                    SELECT
+                        id,
+                        names.primary AS name,
+                        country,
+                        region,
+                        subtype,
+                        admin_level,
+                        parent_division_id
+                    FROM read_parquet('${DIVISION_PATH}')
+                    WHERE country IN ('AU', 'NZ')
+                      AND subtype IN ('locality', 'macrohood', 'neighborhood', 'microhood', 'county', 'region', 'country')
+                ),
+                parents AS (
+                    SELECT
+                        id,
+                        names.primary AS name,
+                        subtype
+                    FROM read_parquet('${DIVISION_PATH}')
+                    WHERE country IN ('AU', 'NZ')
+                )
                 SELECT
                     d.id,
                     d.name,
@@ -144,6 +144,8 @@ jobs:
             ) TO 'boundaries.csv'
             WITH (HEADER, DELIMITER ',');
           "
+          # duckdb -c can exit 0 on SQL errors; fail here rather than publish without the file.
+          test -s boundaries.csv || { echo "boundaries.csv was not written"; exit 1; }
           echo "CSV rows: $(wc -l < boundaries.csv)"
 
       - name: Generate PIP PMTiles (single zoom, full precision)
@@ -205,6 +207,7 @@ jobs:
             WITH (FORMAT GDAL, DRIVER 'FlatGeobuf', LAYER_CREATION_OPTIONS 'SPATIAL_INDEX=YES');
           "
 
+          test -s boundaries-pip.fgb || { echo "boundaries-pip.fgb was not written"; exit 1; }
           echo "PIP FlatGeobuf size: $(du -h boundaries-pip.fgb | cut -f1)"
 
       - name: Generate render PMTiles (multiple zooms, simplified)
@@ -258,6 +261,7 @@ jobs:
 
             **Layers:** locality, macrohood, neighborhood, microhood, county, region, country
             **Source:** Overture Maps divisions theme
+          fail_on_unmatched_files: true
           files: |
             boundaries-pip.pmtiles
             boundaries-pip.fgb
